@@ -26,6 +26,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 FOS_MAGIC = b"ISPLFOS\x00"
+DSP_MAGIC = b"PIMASPEC\x00"
+DSP_HEADER_SIZE = 256
+DSP_DEFAULT_SCALE = 10000.0
 # 4-byte constant XORed with the per-file seed at tag 0x01 offset +0..+3 to
 # produce the repeating 4-byte XOR mask applied to the uint16 reflectance array.
 # ASCII: "lPSi" = "iSPl" (Integrated Spectronics Pty Ltd) reversed.
@@ -155,8 +158,8 @@ class FosSpectrum:
     """
 
     sample_id: str
-    timestamp: datetime.datetime
-    ole_datetime: float
+    timestamp: datetime.datetime | None
+    ole_datetime: float | None
     header_version: tuple[int, ...]
     wavelengths: list[float] = field(repr=False)
     reflectance: list[float] = field(repr=False)
@@ -176,6 +179,7 @@ class FosSpectrum:
     unseen_tags: dict[int, bytes] = field(default_factory=dict, repr=False)
     eof_remainder: int = 0
     path: str | None = None
+    format_variant: str = "fos"
 
     @property
     def n_bands(self) -> int:
@@ -410,6 +414,175 @@ def read_fos(source: str | os.PathLike[str] | bytes | bytearray | memoryview) ->
     )
 
 
+def _bcd_to_int(b: int) -> int:
+    hi, lo = (b >> 4) & 0xF, b & 0xF
+    if hi > 9 or lo > 9:
+        raise ValueError(f"invalid BCD byte {b:#04x}")
+    return hi * 10 + lo
+
+
+def _parse_dsp_bcd_timestamp(raw7: bytes) -> datetime.datetime | None:
+    """Decode PIMA II `.dsp` 7-byte packed BCD timestamp `(sec, min, hour, 0, day, month, yy)`."""
+    if len(raw7) < 7 or not any(raw7):
+        return None
+    try:
+        sec = _bcd_to_int(raw7[0])
+        minute = _bcd_to_int(raw7[1])
+        hour = _bcd_to_int(raw7[2])
+        day = _bcd_to_int(raw7[4])
+        month = _bcd_to_int(raw7[5])
+        yy = _bcd_to_int(raw7[6])
+        year = (1900 + yy) if yy >= 80 else (2000 + yy)
+        return datetime.datetime(year, month, day, hour, minute, sec)
+    except ValueError:
+        return None
+
+
+def read_dsp(source: str | os.PathLike[str] | bytes | bytearray | memoryview) -> FosSpectrum:
+    """
+    Read one legacy PIMA SWIR `.dsp` spectral file from a file path or raw bytes.
+
+    Supports both legacy PIMA `.dsp` variants (`1,458 B` = `256 B` header +
+    `601 × uint16` unmasked reflectance scaled by `10,000.0`):
+    - **Native PIMA II `PIMASPEC`** (`0x00`: version `0x02`, `0x01..0x09`:
+      `b"PIMASPEC\\x00"`, sample ID, comment/depth, packed BCD timestamp,
+      calibration floats, wavelength grid `(1300, 2, 601)`, firmware version).
+    - **FOS-converted ASCII-header `.dsp`** (`0x00..0xFF`: `"FOS file ...
+      converted to .dsp format. Scale factor in FOS file was used so that the
+      numbers herein are reflectance times 10,000.0 ..."`).
+
+    Raises
+    ------
+    ValueError
+        If the input is not a valid PIMA `.dsp` file (rejects non-PIMA `.dsp`
+        files such as Visual Studio project files or XRD spectra).
+    """
+    if isinstance(source, (bytes, bytearray, memoryview)):
+        data = bytes(source)
+        path_str: str | None = None
+    else:
+        path_str = os.fspath(source)
+        with open(path_str, "rb") as f:
+            data = f.read()
+
+    if len(data) < DSP_HEADER_SIZE + 2:
+        raise ValueError(f"not a PIMA .dsp file: too short ({len(data)} B)")
+
+    hdr = data[:DSP_HEADER_SIZE]
+    is_pimaspec = hdr[1:10] == DSP_MAGIC
+    is_fos_conv = hdr.startswith(b"FOS file ") and b".dsp" in hdr[:80].lower()
+    if not (is_pimaspec or is_fos_conv):
+        raise ValueError(
+            f"not a PIMA .dsp file: expected PIMASPEC or FOS-converted header, got {hdr[:16]!r}"
+        )
+
+    if is_pimaspec:
+        ver_byte = hdr[0]
+        sample_id = hdr[0x2A:0x38].split(b"\x00", 1)[0].decode("latin1", errors="replace").strip()
+        comment = hdr[0x3B:0x65].split(b"\x00", 1)[0].decode("latin1", errors="replace").strip()
+        timestamp = _parse_dsp_bcd_timestamp(hdr[0x65:0x6C])
+        cal_f0, cal_f1 = struct.unpack_from("<2f", hdr, 0x8C)
+        start_nm_i, step_nm_i, n_channels = struct.unpack_from("<3H", hdr, 0x94)
+        start_nm = float(start_nm_i) if start_nm_i else 1300.0
+        step_nm = float(step_nm_i) if step_nm_i else 2.0
+        if n_channels == 0:
+            n_channels = (len(data) - DSP_HEADER_SIZE) // 2
+        fw_ver = (hdr[0xBA], hdr[0xBB])
+        inst_word = struct.unpack_from("<H", hdr, 0xC0)[0]
+        acq = FosAcquisition(
+            record_version=fw_ver,
+            scan_number=0,
+            instrument_id=inst_word,
+            integration_level=hdr[0x9A],
+            reference_peak=None,
+            calibration_doubles=(float(cal_f0), float(cal_f1)),
+            raw=hdr[0x8C:0xC2],
+        )
+        header_version: tuple[int, ...] = (ver_byte, fw_ver[0], fw_ver[1])
+        variant = "dsp_pimaspec"
+        ole_dt = (
+            (timestamp - _OLE_EPOCH).total_seconds() / 86400.0 if timestamp is not None else None
+        )
+    else:
+        ascii_hdr = hdr.split(b"\x00", 1)[0].decode("latin1", errors="replace").strip()
+        # Extract sample ID from "FOS file <sample_id> converted to .dsp format..."
+        sample_id = ""
+        marker = " converted to .dsp"
+        low_hdr = ascii_hdr.lower()
+        if low_hdr.startswith("fos file ") and marker in low_hdr:
+            sample_id = ascii_hdr[len("FOS file ") : low_hdr.index(marker)].strip()
+        if not sample_id and path_str:
+            sample_id = Path(path_str).stem
+        comment = ascii_hdr
+        timestamp = None
+        ole_dt = None
+        start_nm = 1300.0
+        step_nm = 2.0
+        n_channels = (len(data) - DSP_HEADER_SIZE) // 2
+        inst_word = 0
+        acq = None
+        header_version = (0,)
+        variant = "dsp_fos_converted"
+
+    need_bytes = DSP_HEADER_SIZE + n_channels * 2
+    if len(data) < need_bytes:
+        raise ValueError(
+            f"PIMA .dsp spectrum truncated: expected {need_bytes} B for {n_channels} "
+            f"channels, got {len(data)} B"
+        )
+    eof_remainder = len(data) - need_bytes
+    if eof_remainder:
+        _warn(f"{eof_remainder} trailing unparsed byte(s) at EOF in .dsp")
+
+    raw_arr = array.array("H")
+    raw_arr.frombytes(data[DSP_HEADER_SIZE:need_bytes])
+    if struct.pack("<H", 1) != struct.pack("=H", 1):  # pragma: no cover -- big-endian host
+        raw_arr.byteswap()
+
+    raw_counts = list(raw_arr)
+    scale = DSP_DEFAULT_SCALE
+    reflectance = [c / scale for c in raw_counts]
+    wavelengths = [start_nm + i * step_nm for i in range(n_channels)]
+
+    return FosSpectrum(
+        sample_id=sample_id,
+        timestamp=timestamp,
+        ole_datetime=ole_dt,
+        header_version=header_version,
+        wavelengths=wavelengths,
+        reflectance=reflectance,
+        raw_counts=raw_counts,
+        start_nm=start_nm,
+        step_nm=step_nm,
+        scale=scale,
+        offset=0.0,
+        instrument_id=inst_word,
+        xor_seed=b"",
+        comment=comment,
+        mineral_id="",
+        sample_depth="",
+        metadata_strings=("", comment, "", "", "", ""),
+        acquisition=acq,
+        tag_order=(),
+        unseen_tags={},
+        eof_remainder=eof_remainder,
+        path=path_str,
+        format_variant=variant,
+    )
+
+
+def read_pima(source: str | os.PathLike[str] | bytes | bytearray | memoryview) -> FosSpectrum:
+    """Auto-detect and read either a PIMA `.fos` (`ISPLFOS`) or legacy `.dsp` (`PIMASPEC` / FOS-converted) file."""
+    if isinstance(source, (bytes, bytearray, memoryview)):
+        head = bytes(source[:16])
+    else:
+        with open(os.fspath(source), "rb") as f:
+            head = f.read(16)
+    if head[:8] == FOS_MAGIC:
+        return read_fos(source)
+    return read_dsp(source)
+
+
 def read_fos_directory(
     directory: str | os.PathLike[str], *, recursive: bool = True
 ) -> list[FosSpectrum]:
@@ -418,6 +591,16 @@ def read_fos_directory(
     it = root.rglob("*") if recursive else root.glob("*")
     fos_paths = sorted(p for p in it if p.is_file() and p.suffix.lower() == ".fos")
     return [read_fos(p) for p in fos_paths]
+
+
+def read_pima_directory(
+    directory: str | os.PathLike[str], *, recursive: bool = True
+) -> list[FosSpectrum]:
+    """Read all PIMA `.fos` and `.dsp` files in a directory, sorted by path."""
+    root = Path(directory)
+    it = root.rglob("*") if recursive else root.glob("*")
+    pima_paths = sorted(p for p in it if p.is_file() and p.suffix.lower() in (".fos", ".dsp"))
+    return [read_pima(p) for p in pima_paths]
 
 
 def export_csv(
@@ -458,7 +641,7 @@ def export_csv(
             acq = sp.acquisition
             writer.writerow([
                 sp.sample_id,
-                sp.timestamp.isoformat(timespec="seconds"),
+                sp.timestamp.isoformat(timespec="seconds") if sp.timestamp else "",
                 sp.instrument_id,
                 acq.scan_number if acq else "",
                 acq.integration_level if acq else "",
@@ -493,7 +676,7 @@ def export_parquet(
 
     cols: dict[str, list[object]] = {
         "sample_id": [s.sample_id for s in spectra],
-        "timestamp": [s.timestamp.isoformat(timespec="seconds") for s in spectra],
+        "timestamp": [s.timestamp.isoformat(timespec="seconds") if s.timestamp else "" for s in spectra],
         "instrument_id": [s.instrument_id for s in spectra],
         "scan_number": [s.acquisition.scan_number if s.acquisition else None for s in spectra],
         "integration_level": [s.acquisition.integration_level if s.acquisition else None for s in spectra],
@@ -534,7 +717,7 @@ def export_xarray(spectra: Sequence[FosSpectrum]):
         coords={
             "sample": ("sample", [s.sample_id for s in spectra]),
             "wavelength": ("wavelength", wl, {"units": "nm"}),
-            "timestamp": ("sample", [s.timestamp.isoformat(timespec="seconds") for s in spectra]),
+            "timestamp": ("sample", [s.timestamp.isoformat(timespec="seconds") if s.timestamp else "" for s in spectra]),
             "instrument_id": ("sample", [s.instrument_id for s in spectra]),
             "comment": ("sample", [s.comment for s in spectra]),
             "mineral_id": ("sample", [s.mineral_id for s in spectra]),

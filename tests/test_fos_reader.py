@@ -10,6 +10,7 @@ import struct
 import pytest
 
 from pyfosread import (
+    DSP_MAGIC,
     FOS_MAGIC,
     FOS_XOR_CONSTANT,
     FosAcquisition,
@@ -20,9 +21,13 @@ from pyfosread import (
     export_parquet,
     export_xarray,
     hull_quotient,
+    read_dsp,
     read_fos,
     read_fos_directory,
+    read_pima,
+    read_pima_directory,
 )
+from pyfosread.cli import main as cli_main
 
 
 def _tlv(tag: int, body: bytes) -> bytes:
@@ -202,3 +207,120 @@ def test_hull_quotient_edge_cases():
     assert hull_quotient([1300.0, 1302.0], [0.5, 0.6]) == [1.0, 1.0]
     with pytest.raises(ValueError):
         hull_quotient([1300.0], [0.5, 0.6])
+
+
+def _int_to_bcd(v: int) -> int:
+    return ((v // 10) << 4) | (v % 10)
+
+
+def build_synthetic_dsp_pimaspec(
+    sample_id: str = "602585",
+    *,
+    comment: str = "585.2m",
+    timestamp: datetime.datetime = datetime.datetime(1998, 7, 23, 16, 4, 58),
+    counts: list[int] | None = None,
+) -> bytes:
+    if counts is None:
+        counts = [3500 + (i * 3) % 1500 for i in range(601)]
+    hdr = bytearray(256)
+    hdr[0] = 0x02
+    hdr[1:10] = DSP_MAGIC
+    sid_b = sample_id.encode("latin1")[:13]
+    hdr[0x2A : 0x2A + len(sid_b)] = sid_b
+    hdr[0x38:0x3B] = bytes((0x07, 0x08, 0x00))
+    com_b = comment.encode("latin1")[:41]
+    hdr[0x3B : 0x3B + len(com_b)] = com_b
+    hdr[0x65:0x6C] = bytes((
+        _int_to_bcd(timestamp.second),
+        _int_to_bcd(timestamp.minute),
+        _int_to_bcd(timestamp.hour),
+        0x00,
+        _int_to_bcd(timestamp.day),
+        _int_to_bcd(timestamp.month),
+        _int_to_bcd(timestamp.year % 100),
+    ))
+    struct.pack_into("<2f", hdr, 0x8C, 0.3655, 0.000637)
+    struct.pack_into("<3H", hdr, 0x94, 1300, 2, len(counts))
+    hdr[0x9A] = 6
+    hdr[0xBA:0xBC] = bytes((2, 7))
+    struct.pack_into("<H", hdr, 0xC0, 0x2E21)
+    return bytes(hdr) + struct.pack(f"<{len(counts)}H", *counts)
+
+
+def build_synthetic_dsp_fos_converted(
+    sample_id: str = "BR02c1a0001",
+    *,
+    counts: list[int] | None = None,
+) -> bytes:
+    if counts is None:
+        counts = [4000 + (i * 2) % 1000 for i in range(601)]
+    hdr = bytearray(256)
+    msg = (
+        f"FOS file {sample_id} converted to .dsp format.  "
+        "Scale factor in FOS file was used so that the numbers herein are reflectance times 10,000.0"
+    ).encode("latin1")
+    hdr[: len(msg)] = msg
+    return bytes(hdr) + struct.pack(f"<{len(counts)}H", *counts)
+
+
+@pytest.mark.parametrize(
+    "ts",
+    [
+        datetime.datetime(1998, 7, 23, 16, 4, 58),
+        datetime.datetime(2006, 10, 15, 15, 35, 47),
+    ],
+)
+def test_roundtrip_synthetic_dsp_pimaspec(ts):
+    counts = [3100 + (i * 5) % 2400 for i in range(601)]
+    raw = build_synthetic_dsp_pimaspec("02MN116a", comment="585.2", timestamp=ts, counts=counts)
+    assert len(raw) == 1458
+
+    sp = read_dsp(raw)
+    sp_auto = read_pima(raw)
+    assert sp.sample_id == sp_auto.sample_id == "02MN116a"
+    assert sp.format_variant == "dsp_pimaspec"
+    assert sp.timestamp == ts
+    assert sp.comment == "585.2"
+    assert sp.n_bands == 601
+    assert sp.scale == 10000.0
+    assert sp.raw_counts == counts
+    assert sp.reflectance[0] == pytest.approx(counts[0] / 10000.0)
+    assert sp.eof_remainder == 0
+    assert sp.acquisition is not None
+    assert sp.acquisition.record_version == (2, 7)
+
+
+def test_roundtrip_synthetic_dsp_fos_converted(tmp_path):
+    counts = [4200 + (i % 400) for i in range(601)]
+    raw = build_synthetic_dsp_fos_converted("BR02c1a0001", counts=counts)
+    p = tmp_path / "BR02c1a0001.dsp"
+    p.write_bytes(raw)
+
+    sp = read_pima(p)
+    assert sp.sample_id == "BR02c1a0001"
+    assert sp.format_variant == "dsp_fos_converted"
+    assert sp.timestamp is None
+    assert sp.raw_counts == counts
+    assert sp.reflectance[0] == pytest.approx(0.42)
+    assert sp.eof_remainder == 0
+
+
+def test_non_pima_dsp_rejected():
+    with pytest.raises(ValueError, match="not a PIMA .dsp file"):
+        read_dsp(b"# Microsoft Developer Studio Project File - Name=\"demo\"\r\n" + b" " * 1400)
+
+
+def test_mixed_fos_and_dsp_directory_and_cli(tmp_path):
+    (tmp_path / "A.FOS").write_bytes(build_synthetic_fos("A_FOS"))
+    (tmp_path / "B.DSP").write_bytes(build_synthetic_dsp_pimaspec("B_DSP"))
+    (tmp_path / "C.dsp").write_bytes(build_synthetic_dsp_fos_converted("C_DSP"))
+
+    spectra = read_pima_directory(tmp_path)
+    assert [s.sample_id for s in spectra] == ["A_FOS", "B_DSP", "C_DSP"]
+
+    csv_out = export_csv(spectra, tmp_path / "mixed.csv")
+    assert len(csv_out.read_text(encoding="utf-8").splitlines()) == 4
+
+    assert cli_main(["info", str(tmp_path)]) == 0
+    assert cli_main(["convert", str(tmp_path), "-o", str(tmp_path / "cli.csv")]) == 0
+    assert cli_main(["convert", str(tmp_path), "-o", str(tmp_path / "cli.sli")]) == 0

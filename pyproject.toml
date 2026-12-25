@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pyfosread"
-version = "0.1.0"
-description = "Clean-room, read-only pure-Python reader for Integrated Spectronics PIMA SWIR (.fos) spectral files"
+version = "0.2.0"
+description = "Clean-room, read-only pure-Python reader for Integrated Spectronics PIMA SWIR (.fos and legacy .dsp) spectral files"
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.10"

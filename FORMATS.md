@@ -98,3 +98,34 @@ Confirmed slot semantics across 41 real files:
 ## 6. Tags `0x06` (`32 B`) and `0x08` (`10 B`)
 
 All-zero across all 41 real files observed to date (**[UNKNOWN]** — likely reserved for optional coordinates/reference metadata); `pyfosread` parses and accounts for their exact lengths cleanly (`0 B` EOF remainder).
+
+---
+
+## 7. Legacy PIMA `.dsp` Binary Format (`1,458 B`)
+
+Derived from **69 real public `.dsp` files** across 5 statutory exploration surveys (NT GEMIS `CR2001-0192`, `CR2003-0172`, `CR2004-0372`, `CR2005-0405`; Saskatchewan SMAD `74H11-0120`) spanning **1998–2006**, and verified against **10 paired `.DSP` ↔ `.FOS` ground-truth files** (`6,010 / 6,010` bands, `max_refl_err = 0.00005` = exact 0.5-LSB quantization of `1/10,000`).
+
+Both legacy `.dsp` variants are fixed **`1,458 B`** = **`256 B` header (`0x00..0xFF`)** + **`601 × uint16` unmasked little-endian reflectance (`0x100..0x5B1`)** scaled by **`10,000.0`** (`reflectance[i] = raw_u16[i] / 10000.0`, `1300..2500 nm` @ `2 nm`, `0 B` EOF remainder on 69/69 files):
+
+### 7.1 Variant A — Native PIMA II `PIMASPEC` Header (`256 B`, `0x00..0xFF`)
+
+| Offset | Size | Type | Field | Confidence |
+|---:|---:|---|---|---|
+| `0x00` | 1 | `uint8` | Format version byte (`0x02` on 17/17 files) | **[CONFIRMED]** |
+| `0x01` | 9 | `bytes` | Magic signature: `50 49 4D 41 53 50 45 43 00` (`"PIMASPEC\0"`) | **[CONFIRMED]** |
+| `0x2A` | 14 | `latin1` | NUL-terminated `sample_id` (e.g. `"602585"`, `"02MN116a"`) | **[CONFIRMED]** |
+| `0x38` | 3 | `bytes` | Flags (`07 08 00` on 17/17 files) | **[UNKNOWN]** |
+| `0x3B` | 42 | `latin1` | NUL-terminated `comment` / depth (e.g. `"585.2"`, `"95m"`, `"325-pp sst"`) | **[CONFIRMED]** |
+| `0x65` | 7 | `7 × BCD` | Packed BCD acquisition timestamp: `(sec, min, hour, 0x00, day, month, yy)` with Y2K pivot (`yy >= 80 → 1900 + yy`, else `2000 + yy`) | **[CONFIRMED]** |
+| `0x8C` | 8 | `2 × float32` | Instrument calibration floats (`~0.34–0.37`, `~0.000634–0.000637`) | **[LIKELY]** |
+| `0x94` | 6 | `3 × uint16` | Wavelength grid: `(start_nm=1300, step_nm=2, n_channels=601)` | **[CONFIRMED]** |
+| `0x9A` | 32 | `8 × 4 B` | Detector segment integration / gain table | **[LIKELY]** |
+| `0xBA` | 2 | `2 × uint8` | Firmware/record version (`(2, 7)` on 17/17 files) | **[CONFIRMED]** |
+| `0xC0` | 2 | `uint16` | Instrument/calibration identifier word | **[LIKELY]** |
+| `0x100` | `2 × n_channels` | `601 × uint16` | Unmasked little-endian reflectance counts (`reflectance = count / 10000.0`) | **[CONFIRMED]** |
+
+### 7.2 Variant B — FOS-Converted ASCII-Header `.dsp` (`256 B`, `0x00..0xFF`)
+
+Produced by legacy PIMA `.fos`-to-`.dsp` conversion tools (52/69 real files across NT GEMIS `CR2001-0192`, `CR2003-0172`, `CR2004-0372`):
+- `0x00..0xFF`: NUL-padded ASCII description starting with `"FOS file <sample_id> converted to .dsp format.  Scale factor in FOS file was used so that the numbers herein are reflectance times 10,000.0 ..."` **[CONFIRMED]**
+- `0x100..0x5B1`: `601 × uint16` unmasked little-endian reflectance counts (`1300..2500 nm` @ `2 nm`, `scale = 10000.0`) **[CONFIRMED]**

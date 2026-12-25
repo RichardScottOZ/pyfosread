@@ -1,9 +1,9 @@
-# pyfosread — Clean-Room PIMA SWIR `.fos` Spectral Reader
+# pyfosread — Clean-Room PIMA SWIR `.fos` & `.dsp` Spectral Reader
 
 > [!IMPORTANT]
 > **Clean-Room & Non-Affiliation Notice**
 >
-> `pyfosread` is an independent, **clean-room**, **read-only** open-source Python library for reading legacy **Integrated Spectronics PIMA II / PIMA SP** short-wave infrared (SWIR) `.fos` spectral files (`ISPLFOS`, PRONOM `fmt/1810`) archived in public government mineral-exploration repositories.
+> `pyfosread` is an independent, **clean-room**, **read-only** open-source Python library for reading legacy **Integrated Spectronics PIMA II / PIMA SP** short-wave infrared (SWIR) `.fos` (`ISPLFOS`, PRONOM `fmt/1810`) and legacy `.dsp` (`PIMASPEC` & FOS-converted) spectral files archived in public government mineral-exploration repositories.
 >
 > - **Not affiliated with or endorsed by Integrated Spectronics or any successor vendor.** "PIMA" and "PIMAView" are trademarks of their respective owners.
 > - **Zero proprietary software or code used.** All format documentation and parsing logic were derived strictly by inspecting publicly archived statutory government exploration filings (Saskatchewan SMAD, Northern Territory GEMIS, Western Australia WAMEX, Geoscience Australia) and cross-checking against paired public TSG `.bip` exports — with no PIMA software, SDK, binaries, or decompilation.
@@ -31,6 +31,7 @@
 | **Tag `0x07` Metadata** | 6-slot Latin-1 string table: operator comment / lithology (slot 1), PIMAView mineral ID (slot 3), sample depth/location (slot 5) | **Confirmed** | 41 / 41 files (`0 B` remainder) |
 | **Tag `0x05` Acquisition** | 104-byte instrument record: firmware version, monotonic `scan_number`, `instrument_id`, `integration_level`, 7 calibration doubles | **Confirmed / Likely** | 41 / 41 files (5 distinct PIMA units) |
 | **Tags `0x06` / `0x08`** | 32-byte and 10-byte reserved blocks | **Handled (0 B tail)** | 41 / 41 files |
+| **Legacy `.dsp` (`PIMASPEC` & FOS-converted)** | `1,458 B` fixed layout (`256 B` header: `02 "PIMASPEC\0"` + BCD timestamp + `(1300, 2, 601)` or ASCII FOS-converted header + `601 × uint16` unmasked reflectance / `10,000.0`) | **Confirmed (Exact to 0.5 LSB)** | **69 / 69** files across 5 NT/SK surveys (`0 B` tail); **10 / 10** paired `.DSP`↔`.FOS` witnesses (`6,010 / 6,010` bands, `max_refl_err = 0.00005`) |
 
 Full byte-level specification lives in [`FORMATS.md`](FORMATS.md).
 
@@ -62,12 +63,15 @@ from pyfosread import (
     export_envi_sli,
     export_parquet,
     export_xarray,
+    read_dsp,
     read_fos,
-    read_fos_directory,
+    read_pima,
+    read_pima_directory,
 )
 
-# 1. Read a single PIMA .fos file (zero dependencies)
-sp = read_fos("sample.FOS")
+# 1. Read a single PIMA .fos or legacy .dsp file (zero dependencies)
+sp = read_pima("sample.FOS")     # auto-dispatches .fos or .dsp
+sp_dsp = read_dsp("legacy.DSP")  # explicit legacy .dsp reader
 print(sp.sample_id, sp.timestamp, sp.n_bands, sp.reflectance_range)
 print("Comment:", sp.comment, "| Mineral ID:", sp.mineral_id, "| Depth:", sp.sample_depth)
 if sp.acquisition:
@@ -76,8 +80,8 @@ if sp.acquisition:
 # Continuum-removed hull quotient (1300-2500 nm)
 hq = sp.hull_quotient()
 
-# 2. Batch-read a directory of .fos files & export to open formats
-spectra = read_fos_directory("pima_folder/")
+# 2. Batch-read a directory of .fos & .dsp files & export to open formats
+spectra = read_pima_directory("pima_folder/")
 export_csv(spectra, "pima_reflectance.csv")
 export_csv(spectra, "pima_hull_quotient.csv", include_hull_quotient=True)
 export_envi_sli(spectra, "pima_library.sli")       # writes .sli + .hdr
